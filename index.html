@@ -1,0 +1,240 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>SeaCap PDF Redactor</title>
+  <style>
+    :root{--muted:#6b7280;--card-border:#e5e7eb;--bg:#111;--ok:#0f766e;--err:#b91c1c}
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial;margin:24px;max-width:900px}
+    .card{border:1px solid var(--card-border);border-radius:14px;padding:18px}
+    h2{margin:0 0 8px 0}
+    .muted{color:var(--muted);font-size:14px;line-height:1.4}
+    .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:12px}
+    input{font-size:16px}
+    button{padding:10px 14px;border-radius:12px;border:0;background:var(--bg);color:#fff;cursor:pointer}
+    button:disabled{opacity:.5;cursor:not-allowed}
+    progress{width:280px;height:14px}
+    .ok{color:var(--ok)}
+    .err{color:var(--err)}
+    .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+  </style>
+</head>
+<body>
+  <div class="card" role="main" aria-labelledby="title">
+    <h2 id="title">Upload → Download Redacted SEACAP APP PDF</h2>
+    <p class="muted"> 
+      Upload a signed SEACAP PDF and download a redacted copy. Only page 1 will be kept. Email/phone fields
+      will be blacked out according to the SEACAP admin-calibrated template (hard-coded).
+    </p>
+
+    <div id="libStatus" class="muted" aria-live="polite"></div>
+
+    <div class="row" style="margin-top:12px">
+      <input id="runFile" type="file" accept="application/pdf" aria-label="Upload PDF"/>
+      <button id="runRedact" disabled>Redact & Download</button>
+      <progress id="prog" value="0" max="1" style="display:none" aria-hidden="true"></progress>
+    </div>
+
+    <p id="runStatus" class="muted" style="margin-top:10px" aria-live="polite"></p>
+  </div>
+
+  <!-- PDF.js (cdnjs) -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.7.570/pdf.min.js"></script>
+  <!-- pdf-lib (cdnjs) -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
+
+  <script>
+    // ===================================================================
+    // Client-only PDF Redactor (designed for GitHub Pages / static hosting)
+    // Requirements satisfied:
+    //  - Pre-calibrated template (normalized coords for page 1 only)
+    //  - Renders page 1 with pdf.js, burns in black boxes, and outputs
+    //    a flattened PDF via pdf-lib (no selectable/recoverable text)
+    //  - Uses cdnjs for libraries
+    //  - Graceful failure with user-visible messages
+    // ===================================================================
+
+    // ======== HARD-CODED TEMPLATE (admin-calibrated boxes on page 1) ========
+    // Normalized coordinates: x,y,w,h in [0..1] relative to rendered page size.
+    const DEFAULT_TEMPLATE = {
+      version: 1,
+      boxes: [
+         // 1) Left 889.51  Top 1438.30  Width 924.09  Height 105.83
+        { page: 1, label: "Redact_1", x: 0.465103, y: 0.581131, w: 0.483184, h: 0.042760 },
+
+        // 2) Left 1225.25 Top 808.31   Width 587.97  Height 115.17
+        { page: 1, label: "Redact_2", x: 0.640654, y: 0.326590, w: 0.307435, h: 0.046533 },
+
+        // 3) Left 106.62  Top 583.12   Width 621.92  Height 110.58
+        { page: 1, label: "Redact_3", x: 0.055749, y: 0.235604, w: 0.325187, h: 0.044679 }
+      ]
+    };
+
+    // ======== UI elements ========
+    const libStatus = document.getElementById("libStatus");
+    const runFile = document.getElementById("runFile");
+    const runRedact = document.getElementById("runRedact");
+    const runStatus = document.getElementById("runStatus");
+    const prog = document.getElementById("prog");
+
+    function setStatus(text, kind) {
+      // kind: undefined | "ok" | "err"
+      runStatus.textContent = text || "";
+      runStatus.className = kind === "ok" ? "ok" : kind === "err" ? "err" : "muted";
+    }
+
+    function libsReady() {
+      return (typeof window.pdfjsLib !== "undefined") && (typeof window.PDFLib !== "undefined");
+    }
+
+    // Boot (libraries are loaded via CDN script tags above)
+    (function boot() {
+      if (!libsReady()) {
+        libStatus.innerHTML = '<span class="err">PDF libraries failed to load. Try refreshing.</span>';
+        return;
+      }
+
+      libStatus.innerHTML = '<span class="ok">Ready ✅</span>';
+
+      // IMPORTANT: set worker from the same CDN/version
+      pdfjsLib.GlobalWorkerOptions.workerSrc =
+        "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.7.570/pdf.worker.min.js";
+
+      // File input change
+      runFile.addEventListener("change", () => {
+        runRedact.disabled = !runFile.files?.[0];
+        setStatus("", null);
+        prog.style.display = "none";
+      });
+
+      runRedact.addEventListener("click", redactAndDownload);
+    })();
+
+    // ======== CORE: REDACT + KEEP ONLY PAGE 1 ========
+    async function redactAndDownload() {
+      const f = runFile.files?.[0];
+      if (!f) return;
+
+      // Reset UI
+      runRedact.disabled = true;
+      prog.style.display = "inline-block";
+      prog.value = 0;
+      prog.max = 1;
+      setStatus("Loading PDF…");
+
+      try {
+        // Read file bytes
+        const bytes = new Uint8Array(await f.arrayBuffer());
+
+        // Load PDF with pdf.js
+        const loadingTask = pdfjsLib.getDocument({ data: bytes });
+        const pdf = await loadingTask.promise;
+
+        // Always take ONLY page 1
+        if (pdf.numPages < 1) {
+          throw new Error("PDF has no pages");
+        }
+
+        const page = await pdf.getPage(1);
+
+        setStatus("Rendering page 1…");
+        // Use a reasonable scale. Admin calibrated boxes assume scale used for calibration.
+        const SCALE = 2.0;
+        const viewport = page.getViewport({ scale: SCALE });
+
+        // Create canvas and render page
+        const canvas = document.createElement("canvas");
+        // Ensure integer sizes
+        canvas.width = Math.floor(viewport.width);
+        canvas.height = Math.floor(viewport.height);
+
+        // getContext with fallback for older browsers
+        let ctx = null;
+        try {
+          ctx = canvas.getContext("2d", { willReadFrequently: true });
+        } catch (err) {
+          ctx = canvas.getContext("2d");
+        }
+        if (!ctx) throw new Error("Unable to create 2D canvas context");
+
+        await page.render({ canvasContext: ctx, viewport }).promise;
+
+        setStatus("Applying redaction…");
+
+        // Apply boxes for page 1 (fill black rectangles)
+        const boxes = DEFAULT_TEMPLATE.boxes.filter(b => b.page === 1);
+        ctx.fillStyle = "#000";
+        for (const b of boxes) {
+          const x = b.x * canvas.width;
+          const y = b.y * canvas.height;
+          const w = b.w * canvas.width;
+          const h = b.h * canvas.height;
+          // Canvas origin is top-left; fillRect draws relative to that
+          ctx.fillRect(x, y, w, h);
+        }
+
+        prog.value = 0.7;
+
+        setStatus("Creating redacted PDF (page 1 only)…");
+
+        // Create new PDF and embed rasterized page image (flattened)
+        const outPdf = await PDFLib.PDFDocument.create();
+
+        // Convert canvas to Blob (more robust than dataURL + fetch)
+        const pngBlob = await new Promise((resolve) => {
+          // toBlob is asynchronous, ensure the callback gets a Blob
+          canvas.toBlob((b) => resolve(b), "image/png");
+        });
+
+        if (!pngBlob) throw new Error("Failed to create image from canvas");
+
+        const pngBytes = await pngBlob.arrayBuffer();
+        const pngImage = await outPdf.embedPng(pngBytes);
+
+        // Create page with same dimensions (units are "PDF points"; this approach keeps visual scale)
+        const outPage = outPdf.addPage([viewport.width, viewport.height]);
+
+        // PDF coordinate origin is bottom-left. drawImage with y:0 will place image at bottom.
+        outPage.drawImage(pngImage, {
+          x: 0,
+          y: 0,
+          width: viewport.width,
+          height: viewport.height
+        });
+
+        prog.value = 0.9;
+
+        const outBytes = await outPdf.save();
+
+        // Trigger download
+        const blob = new Blob([outBytes], { type: "application/pdf" });
+        const url = URL.createObjectURL(blob);
+
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = (f.name.replace(/\.pdf$/i, "") || "REDACTED") + " - REDACTED (PAGE 1 ONLY).pdf";
+        // Append and click to be robust across browsers
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+
+        // Revoke URL after a short delay so the browser has time to start the download
+        setTimeout(() => URL.revokeObjectURL(url), 2000);
+
+        prog.value = 1;
+        setStatus("Done. Download should start automatically.", "ok");
+      } catch (err) {
+        console.error(err);
+        // Fail gracefully and show a compact, user-friendly message
+        const msg = (err && err.message) ? err.message : "An unexpected error occurred";
+        setStatus("Failed: " + msg, "err");
+        libStatus.innerHTML = '<span class="err">Error — see message below</span>';
+      } finally {
+        prog.style.display = "none";
+        runRedact.disabled = false;
+      }
+    }
+  </script>
+</body>
+</html>
